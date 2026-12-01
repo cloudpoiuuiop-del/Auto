@@ -1,0 +1,501 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Setup SDK and Gradle
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          curl -sL -o g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q g.zip
+      - name: Write project files
+        run: |
+          cat > settings.gradle.kts <<'EOF2'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AutoRenewGuard"
+          include(":app")
+          EOF2
+          cat > build.gradle.kts <<'EOF2'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF2
+          cat > gradle.properties <<'EOF2'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF2'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.autorenew.guard"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.autorenew.guard"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF2
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault"
+                  android:allowBackup="false">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GuardService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data
+                          android:name="android.app.device_admin"
+                          android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF2
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF2'
+          <resources>
+              <string name="app_name">AutoRenew Guard</string>
+              <string name="desc">প্রতি ৫ ঘণ্টা পর BlockerHero অটো রিনিউ করে এবং ২১ দিন এই অ্যাপের আনইনস্টল/বন্ধ করা আটকায়।</string>
+          </resources>
+          EOF2
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="200"
+              android:description="@string/desc" />
+          EOF2
+          cat > app/src/main/res/xml/device_admin.xml <<'EOF2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies />
+          </device-admin>
+          EOF2
+          mkdir -p app/src/main/java/com/autorenew/guard
+          cat > app/src/main/java/com/autorenew/guard/AdminReceiver.kt <<'EOF2'
+          package com.autorenew.guard
+
+          import android.app.admin.DeviceAdminReceiver
+
+          class AdminReceiver : DeviceAdminReceiver()
+          EOF2
+          cat > app/src/main/java/com/autorenew/guard/Store.kt <<'EOF2'
+          package com.autorenew.guard
+
+          import android.content.Context
+          import android.content.Intent
+
+          object Store {
+              private fun p(c: Context) = c.getSharedPreferences("guard", Context.MODE_PRIVATE)
+
+              fun lastRenew(c: Context) = p(c).getLong("lastRenew", 0L)
+              fun setLastRenew(c: Context, t: Long) = p(c).edit().putLong("lastRenew", t).apply()
+              fun lastAttempt(c: Context) = p(c).getLong("lastAttempt", 0L)
+              fun setLastAttempt(c: Context, t: Long) = p(c).edit().putLong("lastAttempt", t).apply()
+
+              fun lockEnd(c: Context) = p(c).getLong("lockEnd", 0L)
+              fun setLockEnd(c: Context, t: Long) = p(c).edit().putLong("lockEnd", t).apply()
+              fun lockActive(c: Context) = lockEnd(c) > System.currentTimeMillis()
+
+              fun manualPkg(c: Context) = p(c).getString("pkg", "") ?: ""
+              fun setManualPkg(c: Context, s: String) = p(c).edit().putString("pkg", s.trim()).apply()
+
+              fun lastForegroundPkg(c: Context) = p(c).getString("lastFg", null)
+              fun setLastForegroundPkg(c: Context, s: String) = p(c).edit().putString("lastFg", s).apply()
+
+              fun findBlockerPkg(c: Context): String? {
+                  val m = manualPkg(c)
+                  if (m.isNotEmpty()) return m
+                  val pm = c.packageManager
+                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  return pm.queryIntentActivities(i, 0)
+                      .firstOrNull { it.loadLabel(pm).toString().replace(" ", "").contains("blockerhero", true) }
+                      ?.activityInfo?.packageName
+              }
+          }
+          EOF2
+          cat > app/src/main/java/com/autorenew/guard/GuardService.kt <<'EOF2'
+          package com.autorenew.guard
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.app.KeyguardManager
+          import android.app.admin.DevicePolicyManager
+          import android.content.BroadcastReceiver
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class GuardService : AccessibilityService() {
+
+              companion object {
+                  var instance: GuardService? = null
+                  const val RENEW_INTERVAL = 5L * 60 * 60 * 1000
+                  const val RETRY_AFTER_FAIL = 30L * 60 * 1000
+                  const val FALLBACK_TAP_OFFSET_PX = 10
+                  private const val OUR_NAME = "autorenew guard"
+                  private val GUARDED_PKG_PARTS = listOf(
+                      "settings", "packageinstaller", "permissioncontroller",
+                      "vending", "launcher", "securitycenter", "systemui"
+                  )
+                  private val DANGER_WORDS = listOf(
+                      "use autorenew guard", "stop autorenew guard", "uninstall", "force stop",
+                      "deactivate", "device admin", "clear data", "clear storage"
+                  )
+              }
+
+              private val h = Handler(Looper.getMainLooper())
+              private var renewing = false
+              private var clicked = false
+              private var renewStart = 0L
+              private var clickTime = 0L
+              private var bhPkg: String? = null
+              private var returnPkg: String? = null
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) { check() }
+              }
+              private val loop = object : Runnable {
+                  override fun run() { check(); h.postDelayed(this, 5 * 60 * 1000L) }
+              }
+              private val tick = object : Runnable {
+                  override fun run() { if (renewing) { renewTick(); if (renewing) h.postDelayed(this, 1000) } }
+              }
+
+              override fun onServiceConnected() {
+                  instance = this
+                  val f = IntentFilter(Intent.ACTION_USER_PRESENT)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_EXPORTED)
+                  else registerReceiver(receiver, f)
+                  h.removeCallbacks(loop)
+                  h.post(loop)
+              }
+
+              override fun onDestroy() {
+                  instance = null
+                  try { unregisterReceiver(receiver) } catch (_: Exception) {}
+                  h.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+
+              override fun onInterrupt() {}
+
+              fun check() {
+                  releaseIfExpired()
+                  if (renewing) return
+                  val now = System.currentTimeMillis()
+                  val due = now - Store.lastRenew(this) >= RENEW_INTERVAL
+                  val retryOk = now - Store.lastAttempt(this) >= RETRY_AFTER_FAIL
+                  if (due && retryOk && userActive()) startRenew()
+              }
+
+              private fun userActive(): Boolean {
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                  return pm.isInteractive && !km.isKeyguardLocked
+              }
+
+              fun startRenew() {
+                  if (renewing) return
+                  val pkg = Store.findBlockerPkg(this) ?: return
+                  val i = packageManager.getLaunchIntentForPackage(pkg) ?: return
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  Store.setLastAttempt(this, System.currentTimeMillis())
+                  returnPkg = Store.lastForegroundPkg(this)
+                  startActivity(i)
+                  bhPkg = pkg
+                  renewing = true
+                  clicked = false
+                  renewStart = System.currentTimeMillis()
+                  h.removeCallbacks(tick)
+                  h.postDelayed(tick, 2000)
+              }
+
+              private fun renewTick() {
+                  val now = System.currentTimeMillis()
+                  if (now - renewStart > 60_000) { finishRenew(); return }
+                  val root = rootInActiveWindow ?: return
+                  if (root.packageName?.toString() != bhPkg) return
+                  if (!clicked) {
+                      if (tryClick(root)) {
+                          clicked = true
+                          clickTime = now
+                          Store.setLastRenew(this, now)
+                      } else scroll(root)
+                  } else if (now - clickTime > 2500) {
+                      finishRenew()
+                  }
+              }
+
+              private fun finishRenew() {
+                  renewing = false
+                  val pkg = returnPkg
+                  returnPkg = null
+                  val launched = pkg != null && try {
+                      val ri = packageManager.getLaunchIntentForPackage(pkg)
+                      if (ri != null) {
+                          ri.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                          startActivity(ri)
+                          true
+                      } else false
+                  } catch (_: Exception) { false }
+                  if (!launched) performGlobalAction(GLOBAL_ACTION_HOME)
+              }
+
+              private fun tryClick(root: AccessibilityNodeInfo): Boolean {
+                  val label = root.findAccessibilityNodeInfosByText("Completed days").firstOrNull() ?: return false
+                  val r = Rect(); label.getBoundsInScreen(r)
+
+                  val cands = ArrayList<AccessibilityNodeInfo>()
+                  collect(root, r, cands)
+                  val best = cands.minByOrNull {
+                      val b = Rect(); it.getBoundsInScreen(b); b.width() * b.height()
+                  }
+                  if (best != null && best.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+
+                  tap((r.right + FALLBACK_TAP_OFFSET_PX).toFloat(), r.centerY().toFloat())
+                  return true
+              }
+
+              private fun collect(n: AccessibilityNodeInfo?, row: Rect, out: MutableList<AccessibilityNodeInfo>) {
+                  if (n == null) return
+                  val b = Rect(); n.getBoundsInScreen(b)
+                  val cls = n.className?.toString() ?: ""
+                  val desc = n.contentDescription?.toString()?.lowercase() ?: ""
+                  val sameRow = b.centerY() in (row.top - 12)..(row.bottom + 12)
+                  val isSwitch = cls.contains("Switch", true) || cls.contains("Toggle", true) || cls.contains("CheckBox", true)
+                  val descHit = listOf("refresh", "renew", "reset", "sync").any { desc.contains(it) }
+                  if (sameRow && !isSwitch && b.width() in 1..220 && (n.isClickable || descHit)) out.add(n)
+                  for (i in 0 until n.childCount) collect(n.getChild(i), row, out)
+              }
+
+              private fun scroll(root: AccessibilityNodeInfo) {
+                  findScrollable(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+              }
+
+              private fun findScrollable(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                  if (n == null) return null
+                  if (n.isScrollable) return n
+                  for (i in 0 until n.childCount) findScrollable(n.getChild(i))?.let { return it }
+                  return null
+              }
+
+              private fun tap(x: Float, y: Float) {
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  dispatchGesture(g, null, null)
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e == null) return
+                  val pkg = e.packageName?.toString() ?: return
+
+                  // ---------- কোন অ্যাপে ছিলেন তা মনে রাখা (রিনিউ শেষে ওখানেই ফিরে যেতে) ----------
+                  if (!renewing && e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                      val blockerPkg = Store.findBlockerPkg(this)
+                      if (pkg != packageName && pkg != blockerPkg) {
+                          Store.setLastForegroundPkg(this, pkg)
+                      }
+                  }
+
+                  // ---------- ২১ দিনের লক (শুধু এই অ্যাপের জন্য) ----------
+                  if (pkg == packageName || !Store.lockActive(this)) return
+                  if (GUARDED_PKG_PARTS.none { pkg.contains(it, true) }) return
+                  val root = rootInActiveWindow ?: return
+                  val sb = StringBuilder()
+                  gather(root, sb, 0)
+                  val t = sb.toString()
+                  if (t.contains(OUR_NAME) && DANGER_WORDS.any { t.contains(it) }) {
+                      performGlobalAction(GLOBAL_ACTION_HOME)
+                  }
+              }
+
+              private fun gather(n: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
+                  if (n == null || depth > 25) return
+                  n.text?.let { sb.append(it.toString().lowercase()).append('\n') }
+                  n.contentDescription?.let { sb.append(it.toString().lowercase()).append('\n') }
+                  for (i in 0 until n.childCount) gather(n.getChild(i), sb, depth + 1)
+              }
+
+              private fun releaseIfExpired() {
+                  val end = Store.lockEnd(this)
+                  if (end != 0L && System.currentTimeMillis() > end) {
+                      try {
+                          val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                          dpm.removeActiveAdmin(ComponentName(this, AdminReceiver::class.java))
+                      } catch (_: Exception) {}
+                      Store.setLockEnd(this, 0L)
+                  }
+              }
+          }
+          EOF2
+          cat > app/src/main/java/com/autorenew/guard/MainActivity.kt <<'EOF2'
+          package com.autorenew.guard
+
+          import android.app.Activity
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.ViewGroup
+          import android.widget.*
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var pkgInput: EditText
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 60, 40, 40) }
+                  val sv = ScrollView(this).apply { addView(box) }
+                  setContentView(sv)
+
+                  status = TextView(this).apply { textSize = 15f }
+                  box.addView(status)
+
+                  fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                      text = t; isAllCaps = false; setOnClickListener { f(); refresh() }
+                      box.addView(this, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  }
+
+                  btn("১. Accessibility চালু করুন") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  btn("২. Device Admin চালু করুন (আনইনস্টল আটকাতে)") {
+                      val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                          .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this, AdminReceiver::class.java))
+                      startActivity(i)
+                  }
+                  btn("৩. ব্যাটারি অপটিমাইজেশন থেকে বাদ দিন") {
+                      startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  }
+                  btn("৪. Display over other apps অনুমতি") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+
+                  pkgInput = EditText(this).apply {
+                      hint = "BlockerHero প্যাকেজ নাম (খালি রাখলে অটো খুঁজবে)"
+                      inputType = InputType.TYPE_CLASS_TEXT
+                      setText(Store.manualPkg(this@MainActivity))
+                  }
+                  box.addView(pkgInput)
+                  btn("প্যাকেজ নাম সেভ") { Store.setManualPkg(this, pkgInput.text.toString()) }
+
+                  btn("এখনই রিনিউ টেস্ট করুন") {
+                      val s = GuardService.instance
+                      if (s == null) toast("আগে Accessibility চালু করুন") else s.startRenew()
+                  }
+                  btn("২ মিনিটের টেস্ট লক") { startLock(2L * 60 * 1000) }
+                  btn("২১ দিনের লক চালু করুন") { startLock(21L * 24 * 60 * 60 * 1000) }
+                  refresh()
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+
+              private fun startLock(ms: Long) {
+                  if (Store.lockActive(this)) { toast("লক আগে থেকেই চালু আছে"); return }
+                  Store.setLockEnd(this, System.currentTimeMillis() + ms)
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun refresh() {
+                  val f = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
+                  val acc = GuardService.instance != null
+                  val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  val adm = dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))
+                  val last = Store.lastRenew(this)
+                  val lockEnd = Store.lockEnd(this)
+                  status.text = buildString {
+                      append("Accessibility: ").append(if (acc) "চালু ✔" else "বন্ধ ✘").append('\n')
+                      append("Device Admin: ").append(if (adm) "চালু ✔" else "বন্ধ ✘").append('\n')
+                      append("BlockerHero: ").append(Store.findBlockerPkg(this@MainActivity) ?: "পাওয়া যায়নি").append('\n')
+                      append("শেষ রিনিউ: ").append(if (last == 0L) "এখনো হয়নি" else f.format(Date(last))).append('\n')
+                      append("লক: ").append(if (Store.lockActive(this@MainActivity)) "চালু, শেষ ${f.format(Date(lockEnd))}" else "বন্ধ").append("\n\n")
+                  }
+              }
+          }
+          EOF2
+      - name: Build
+        run: ./gradle-8.7/bin/gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoRenewGuard-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
